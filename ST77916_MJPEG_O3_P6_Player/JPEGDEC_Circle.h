@@ -64,6 +64,9 @@
 #define MAX_BUFFERED_PIXELS (23 * 16 * 16)
 #define MCU_SKIP -8
 
+// Per-frame experiments. openRAM resets the flags and counters.
+enum { BLOCK_SOLID = 1, BLOCK_LAZY_CLEAR = 2 };
+
 // Decoder options
 #define JPEG_AUTO_ROTATE 1
 #define JPEG_SCALE_HALF 2
@@ -164,6 +167,7 @@ typedef struct _jpegcompinfo
 // These values are fixed over the whole image
 // For compression, they must be supplied by the user interface
 // for decompression, they are read from the SOF marker.
+unsigned char sampling, scanOrder; // P4 requires Y(2x2), Cb(1x1), Cr(1x1) in order
 unsigned char component_needed;  /*  do we need the value of this component? */
 unsigned char component_id;     /* identifier for this component (0..255) */
 unsigned char component_index;  /* its index in SOF or cinfo->comp_info[] */
@@ -237,6 +241,12 @@ typedef struct jpeg_image_tag
     uint8_t ucFileBuf[JPEG_FILE_BUF_SIZE]; // holds temp data and pixel stack
     uint8_t ucHuffDC[DC_TABLE_SIZE * 2]; // up to 2 'short' tables
     uint16_t usHuffAC[HUFF11SIZE * 2];
+    uint8_t idctProfile, blockProfile;
+    uint8_t huffmanEnabled;
+    uint16_t huffHits, hiddenHits;
+    uint16_t solidHits, clearSkips;
+    uint16_t idctExperimentBlocks;
+    uint16_t idctMismatches;
 } JPEGIMAGE;
 
 #ifdef __cplusplus
@@ -282,6 +292,15 @@ class JPEGDEC
     void setPixelType(int iType); // defaults to little endian
     int getPixelType();
     void setMaxOutputSize(int iMaxMCUs);
+    void setBlockProfile(uint8_t profile) { _jpeg.blockProfile = profile; }
+    void setHuffmanFastPath(bool enabled) { _jpeg.huffmanEnabled = enabled; }
+    uint16_t getHuffmanHits() const { return _jpeg.huffHits; }
+    uint16_t getHiddenHits() const { return _jpeg.hiddenHits; }
+    uint16_t getSolidHits() const { return _jpeg.solidHits; }
+    uint16_t getClearSkips() const { return _jpeg.clearSkips; }
+    void setIDCTProfile(uint8_t profile) { _jpeg.idctProfile = profile; }
+    uint16_t getIDCTExperimentBlocks() const { return _jpeg.idctExperimentBlocks; }
+    uint16_t getIDCTMismatches() const { return _jpeg.idctMismatches; }
 
   private:
     JPEGIMAGE _jpeg;

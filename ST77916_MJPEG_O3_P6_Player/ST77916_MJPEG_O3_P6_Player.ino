@@ -15,6 +15,7 @@
 #include "HybridFrameInput.h"
 #include "AdaptivePrefixCache.h"
 #include "PanelInit.h"
+#include "PlaybackStats.h"
 
 // Upper playback rate. Match this to the encoded video frame rate if desired.
 constexpr uint32_t VIDEO_FPS = 60;
@@ -25,15 +26,24 @@ constexpr size_t MAX_JPEG_BYTES = 128 * 1024;
 constexpr size_t CACHE_LIMIT = (72 * 1024 * 1024) / 10; // 7.2 MiB, leaves PSRAM margin after RGB slots.
 constexpr size_t CACHE_HEADROOM = 64 * 1024;
 constexpr unsigned RGB_SLOTS = 3;
+constexpr uint8_t ACTIVE_IDCT_PROFILE = IDCT_FOUR_COLUMNS;
+static_assert(JPEG_ENABLE_S3_IDCT_ROWS2 && JPEG_S3_IDCT_AVAILABLE, "ESP32-S3 SIMD is required");
 constexpr bool REPORT_FRAME_STATS = true;
 constexpr uint32_t FRAME_STATS_PERIOD_US = 2000000;
-constexpr size_t FRAME_INTERVAL_BUCKETS = 101; // 10 ms buckets through 1 second.
+
 
 constexpr uint16_t YIELD_EVERY_JOBS = 1;
 constexpr uint32_t WATCHDOG_TIMEOUT_MS = 5000;
 
-struct Frame { uint8_t slot; uint32_t sequence; uint32_t decodeUs; bool ok; };
+struct Frame {
+  uint32_t sequence, decodeUs;
+  size_t number;
+  uint8_t slot;
+  bool native;
+  bool ok;
+};
 struct Job { Frame frame; uint8_t *data; size_t bytes; };
+TransferWindow *windows = nullptr; // Owned by displayTask after setup.
 File video;
 MjpegReader reader(video);
 HybridFrameInput frameInput;
@@ -66,6 +76,23 @@ bool configureTaskWatchdog(uint32_t timeoutMs, esp_err_t &result) {
   return result == ESP_OK;
 }
 
+bool decodeOne(JPEGDEC &decoder, Job &job, JpegPixelOutput &pixels) {
+  if (!decoder.openRAM(job.data, job.bytes, JpegPixelOutput::draw)) return false;
+  bool ok = false;
+  if (decoder.getWidth() == 360 && decoder.getHeight() == 360 &&
+      decoder.getJPEGType() == JPEG_MODE_BASELINE) {
+    decoder.setUserPointer(&pixels);
+    decoder.setPixelType(RGB565_BIG_ENDIAN);
+    decoder.setIDCTProfile(ACTIVE_IDCT_PROFILE);
+    decoder.setBlockProfile(BLOCK_SOLID | BLOCK_LAZY_CLEAR);
+    decoder.setHuffmanFastPath(true);
+    job.frame.native = decoder.getSubSample() == 0x22;
+    ok = decoder.decode(0, 0, 0) && decoder.getLastError() == JPEG_SUCCESS;
+  }
+  decoder.close();
+  return ok;
+}
+
 void decodeWorker(void *argument) {
   const unsigned worker = reinterpret_cast<uintptr_t>(argument);
   JPEGDEC &decoder = *decoders[worker];
@@ -73,112 +100,88 @@ void decodeWorker(void *argument) {
   for (;;) {
     Job job;
     xQueueReceive(jobs[worker], &job, portMAX_DELAY);
-    bool ok = false;
+    Frame &frame = job.frame;
+    pixels.reset(rgb[frame.slot]);
     const uint32_t decodeStarted = micros();
-    if (decoder.openRAM(job.data, job.bytes, JpegPixelOutput::draw)) {
-      if (decoder.getWidth() == 360 && decoder.getHeight() == 360 &&
-          decoder.getJPEGType() == JPEG_MODE_BASELINE) {
-        pixels.reset(rgb[job.frame.slot]);
-        decoder.setUserPointer(&pixels);
-        decoder.setPixelType(RGB565_BIG_ENDIAN);
-        ok = decoder.decode(0, 0, 0) && decoder.getLastError() == JPEG_SUCCESS;
-      }
-      decoder.close();
-    }
-    job.frame.decodeUs = micros() - decodeStarted;
-    job.frame.ok = ok;
-    xQueueSend(results[worker], &job.frame, portMAX_DELAY);
-    delay(1); // Yield so the per-core idle task can run after every job.
+    frame.ok = decodeOne(decoder, job, pixels);
+    frame.decodeUs = micros() - decodeStarted;
+    xQueueSend(results[worker], &frame, portMAX_DELAY);
+    delay(1);
   }
 }
 
 void displayTask(void *) {
+  const size_t count = reader.frameCount();
+  WindowPlan plan(windows, count);
+  PlaybackStats stats;
   uint32_t displayed = 0, nextAt = 0;
-  uint32_t statsWindowStart = micros(), lastDisplayComplete = 0, windowFrames = 0;
-  uint32_t intervalCount = 0, maxIntervalUs = 0, intervalsOver100ms = 0;
-  uint64_t intervalSumUs = 0, decodeSumUs = 0;
-  uint16_t intervalHistogram[FRAME_INTERVAL_BUCKETS] = {};
+  size_t expected = 0;
+  bool first = true;
+  int held = -1;
+
   for (;;) {
     Frame frame;
     xQueueReceive(results[displayed % 2], &frame, portMAX_DELAY);
-    if (!frame.ok || frame.sequence != displayed) {
+    if (!frame.ok || frame.sequence != displayed || frame.number != expected) {
       fail("JPEG decode or frame order failed");
       xQueueSend(freeFrames, &frame.slot, portMAX_DELAY);
-      vTaskDelete(nullptr); return;
+      vTaskDelete(nullptr);
+      return;
     }
-    if (displayed) while (static_cast<int32_t>(nextAt - micros()) > 0) delay(1);
+    if (++expected == count) expected = 0;
+
+    const bool learning = plan.learning();
+    const bool enabled = plan.enabled();
+    const auto *current = rgb[frame.slot];
+    const auto rect = plan.next(frame.number, held < 0 ? nullptr : rgb[held], current, frame.native);
+    if (enabled && !plan.enabled()) {
+      Serial.printf("LCD_FALLBACK,reason=%s,mode=full-frame\n",
+                    frame.native ? "invalid_window" : "requires_420");
+    }
+
+    if (!first) while (static_cast<int32_t>(nextAt - micros()) > 0) delay(1);
     const uint32_t started = micros();
-    panel.writeFrame(rgb[frame.slot]);
+    panel.writeFrame(current, rect);
     const uint32_t completedAt = micros();
-    xQueueSend(freeFrames, &frame.slot, portMAX_DELAY);
-    if (!displayed) digitalWrite(LCD_BACKLIGHT_PIN, HIGH);
 
+    // DMA has drained. Keep just the last frame while learning transitions.
+    if (held >= 0) {
+      const uint8_t old = uint8_t(held);
+      xQueueSend(freeFrames, &old, portMAX_DELAY);
+      held = -1;
+    }
+    if (plan.learning()) held = frame.slot;
+    else xQueueSend(freeFrames, &frame.slot, portMAX_DELAY);
+    if (first) digitalWrite(LCD_BACKLIGHT_PIN, HIGH);
+
+    if (learning && !plan.learning()) {
+      Serial.printf("LEARN_DONE,frames=%u,ready=%u,includes_wrap=%u\n",
+                    unsigned(count), unsigned(plan.enabled()), unsigned(plan.enabled()));
+    } else if (learning && frame.number && frame.number % 100 == 0) {
+      Serial.printf("LEARN_PROGRESS,frames=%u\n", unsigned(frame.number));
+    }
     if (REPORT_FRAME_STATS) {
-      ++windowFrames;
-      decodeSumUs += frame.decodeUs;
-      if (lastDisplayComplete) {
-        const uint32_t intervalUs = completedAt - lastDisplayComplete;
-        size_t bucket = intervalUs / 10000UL;
-        if (bucket >= FRAME_INTERVAL_BUCKETS) bucket = FRAME_INTERVAL_BUCKETS - 1;
-        ++intervalHistogram[bucket];
-        ++intervalCount;
-        intervalSumUs += intervalUs;
-        maxIntervalUs = max(maxIntervalUs, intervalUs);
-        if (intervalUs >= 100000) ++intervalsOver100ms;
-      }
-      lastDisplayComplete = completedAt;
-
-      const uint32_t elapsedUs = completedAt - statsWindowStart;
-      if (elapsedUs >= FRAME_STATS_PERIOD_US) {
-        const uint64_t fpsHundredths =
-            (static_cast<uint64_t>(windowFrames) * 100000000ULL + elapsedUs / 2) / elapsedUs;
-        const uint32_t avgMsTenths = intervalCount
-            ? static_cast<uint32_t>((intervalSumUs + static_cast<uint64_t>(intervalCount) * 50) /
-                                    (static_cast<uint64_t>(intervalCount) * 100))
-            : 0;
-        const uint32_t decodeAvgMsTenths =
-            (decodeSumUs + static_cast<uint64_t>(windowFrames) * 50) /
-            (static_cast<uint64_t>(windowFrames) * 100);
-        const uint32_t p95Target = intervalCount ? (intervalCount * 95 + 99) / 100 : 0;
-        uint32_t p95UpperMs = 0, cumulative = 0;
-        for (size_t i = 0; i < FRAME_INTERVAL_BUCKETS && p95Target; ++i) {
-          cumulative += intervalHistogram[i];
-          if (cumulative >= p95Target) {
-            p95UpperMs = static_cast<uint32_t>((i + 1) * 10);
-            break;
-          }
+      if (first || (learning && !plan.learning())) {
+        stats.reset(completedAt);
+      } else if (!learning) {
+        stats.record(completedAt, frame.decodeUs, completedAt - started, rect.bytes());
+        if (completedAt - stats.start >= FRAME_STATS_PERIOD_US) {
+          if (Serial.availableForWrite() >= 200) stats.report(displayed + 1);
+          stats.reset(completedAt);
         }
-        // Keep serial output off the critical path if the USB buffer is backed up.
-        if (Serial.availableForWrite() >= 200) {
-          Serial.printf("PLAYBACK_STATS,frames=%u,total=%u,fps=%u.%02u,avg_ms=%u.%u,p95_upper_ms=%u,max_ms=%u,ge100ms=%u,decode_avg_ms=%u.%u\n",
-              static_cast<unsigned>(windowFrames), static_cast<unsigned>(displayed + 1),
-              static_cast<unsigned>(fpsHundredths / 100), static_cast<unsigned>(fpsHundredths % 100),
-              static_cast<unsigned>(avgMsTenths / 10), static_cast<unsigned>(avgMsTenths % 10),
-              static_cast<unsigned>(p95UpperMs), static_cast<unsigned>((maxIntervalUs + 500) / 1000),
-              static_cast<unsigned>(intervalsOver100ms),
-              static_cast<unsigned>(decodeAvgMsTenths / 10), static_cast<unsigned>(decodeAvgMsTenths % 10));
-        }
-        statsWindowStart = completedAt;
-        windowFrames = intervalCount = maxIntervalUs = intervalsOver100ms = 0;
-        intervalSumUs = decodeSumUs = 0;
-        memset(intervalHistogram, 0, sizeof(intervalHistogram));
       }
     }
-
-    if (!displayed || static_cast<int32_t>(started - nextAt) >= static_cast<int32_t>(FRAME_PERIOD_US)) nextAt = started;
+    if (first || static_cast<int32_t>(started - nextAt) >= static_cast<int32_t>(FRAME_PERIOD_US))
+      nextAt = started;
     nextAt += FRAME_PERIOD_US;
     ++displayed;
+    first = false;
   }
 }
 
 void setup() {
   Serial.begin(115200);
   delay(300);
-  Serial.printf("WIDECIRCLE_IDCT,profile=%u,rows2=%u\n",
-      static_cast<unsigned>(JPEG_IDCT_TEST_PROFILE),
-      static_cast<unsigned>(JPEG_ENABLE_S3_IDCT_ROWS2 && JPEG_S3_IDCT_AVAILABLE));
-  Serial.printf("JPEG_OUTPUT_BUFFER,mcu_per_band=%u,buffer_pixels=%u,circle_copy_skip=1\n",
-                unsigned(MAX_BUFFERED_PIXELS / 256), unsigned(MAX_BUFFERED_PIXELS));
   esp_err_t watchdogResult = ESP_OK;
   const bool watchdogConfigured = configureTaskWatchdog(WATCHDOG_TIMEOUT_MS, watchdogResult);
   appliedWatchdogTimeoutMs = watchdogConfigured ? WATCHDOG_TIMEOUT_MS : 0;
@@ -211,6 +214,13 @@ void setup() {
       fail("prefix cache allocation or flash read failed"); return;
     }
   }
+  // Allocate only after reserving the original player cache and tail buffers.
+  const size_t planBytes = reader.frameCount() * sizeof(TransferWindow);
+  const size_t freeRam = heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (planBytes + CACHE_HEADROOM <= freeRam)
+    windows = static_cast<TransferWindow *>(heap_caps_malloc(planBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (windows) Serial.printf("LEARN_START,frames=%u,table_bytes=%u\n", unsigned(reader.frameCount()), unsigned(planBytes));
+  else Serial.println("LCD_FALLBACK,reason=window_memory,mode=full-frame");
   const bool whole = reader.cachedFrameCount() == reader.frameCount();
   Serial.printf("PLAYBACK,mode=%s,video_bytes=%u,frames=%u,cached_bytes=%u,cached_frames=%u,input_bytes=%u\n",
       whole ? "1-full-cache" : "2-prefix-flash", static_cast<unsigned>(video.size()),
@@ -223,7 +233,8 @@ void setup() {
   Serial.println("CIRCLE_MCU_SKIP,enabled=baseline-360x360-16x16-only,partial-edge-mcus=decoded");
 
   const int displayCore = xPortGetCoreID() == 0 ? 1 : 0;
-  if (!panel.begin(8192, displayCore)) { fail("LCD initialization failed"); return; }
+  if (!panel.begin(displayCore)) { fail("LCD initialization failed"); return; }
+  Serial.println("LCD_CONFIG,mode=adaptive-sram,clock_hz=40000000,chunk_bytes=16384,slots=2,sram_bytes=32768,queue_depth=4");
   freeFrames = xQueueCreate(RGB_SLOTS, sizeof(uint8_t));
   if (!freeFrames) { fail("frame queue allocation failed"); return; }
   for (uint8_t i = 0; i < RGB_SLOTS; ++i) xQueueSend(freeFrames, &i, 0);
@@ -255,13 +266,14 @@ void loop() {
   Frame frame{};
   if (xQueueReceive(freeFrames, &frame.slot, pdMS_TO_TICKS(10)) != pdTRUE) return;
   frame.sequence = sequence;
+  frame.number = frameNumber;
   uint8_t *data = nullptr; size_t bytes = 0;
   if (!frameInput.read(frameNumber, frame.slot, data, bytes)) {
     xQueueSend(freeFrames, &frame.slot, portMAX_DELAY);
     fail("frame read failed"); return;
   }
+  if (++frameNumber == reader.frameCount()) frameNumber = 0;
   Job job{frame, data, bytes};
   xQueueSend(jobs[sequence % 2], &job, portMAX_DELAY);
   ++sequence;
-  frameNumber = (frameNumber + 1) % reader.frameCount();
 }

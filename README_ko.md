@@ -33,6 +33,7 @@ LCD가 빠진 수냉쿨러를 당근에서 저렴하게 구해서 화면을 직�
 - JPEG 출력 버퍼를 **가로 23 MCU(5,888픽셀)**로 넓혀 16픽셀 높이의 한 띠를 콜백 한 번으로 넘깁니다.
 - ESP32-S3의 SIMD **rows2 IDCT**는 조건을 만족하는 JPEG 블록의 행 방향 역변환을 가속합니다. 나머지 블록은 기존 스칼라 경로에서 처리합니다.
 - 영상에 따라 두 메모리 모드 중 하나를 자동으로 선택합니다.
+- P6는 첫 바퀴에 연속된 RGB565 프레임의 변경 영역을 기록합니다. 이후에는 이 영역만 전송합니다. 영역이 화면의 90% 이상이면 전체를 전송하고, 동일한 프레임은 전송을 생략합니다. 부분 전송은 baseline 4:2:0 JPEG에서 동작합니다.
 
 | 모드 | 시리얼 로그 | 동작 |
 |---|---|---|
@@ -45,9 +46,9 @@ LCD가 빠진 수냉쿨러를 당근에서 저렴하게 구해서 화면을 직�
 
 ## 재생 속도
 
-기본 `VIDEO_FPS` 상한은 60 FPS입니다. O3 배포판에서 시험 영상을 PSRAM에 캐시했을 때 **최대 약 50 FPS**를 기록했습니다. 실제 재생 속도는 장면 복잡도, JPEG 화질, 캐시 모드에 따라 달라집니다.
+기본 `VIDEO_FPS` 상한은 60 FPS입니다. P6 실험판에서는 동봉된 747프레임 영상을 PSRAM에 캐시해 **60 FPS**로 재생했습니다. 실제 속도는 장면 복잡도, JPEG 화질, 캐시 모드, 변경 영역 크기에 따라 달라집니다.
 
-MJPEG에는 프레임별 재생 간격이 저장되지 않으므로, 변환할 때 설정한 FPS와 `VIDEO_FPS`를 맞춰 주세요. 재생 목표 속도를 바꾸려면 `ST77916_MJPEG_O3.ino`에서 다음 값을 수정하면 됩니다.
+MJPEG에는 프레임별 재생 간격이 저장되지 않으므로, 변환할 때 설정한 FPS와 `VIDEO_FPS`를 맞춰 주세요. 재생 목표 속도를 바꾸려면 `ST77916_MJPEG_O3_P6_Player/ST77916_MJPEG_O3_P6_Player.ino`에서 다음 값을 수정하면 됩니다.
 
 ```cpp
 constexpr uint32_t VIDEO_FPS = 60;
@@ -106,18 +107,16 @@ Arduino IDE에서 `ESP32S3 Dev Module`을 선택하고 다음 설정을 사용�
 | Flash Size | 16 MB (128 Mbit) |
 | PSRAM | OPI PSRAM |
 | USB CDC On Boot | Enabled |
-| Partition Scheme | Custom, 스케치 폴더의 `partitions.csv` 사용 |
 
-커스텀 파티션은 앱 768 KiB와 LittleFS 14.75 MiB를 배정합니다. 펌웨어와 LittleFS 이미지를 같은 파티션 구성으로 올려야 합니다.
+ESP32 코어와 LittleFS 업로더가 스케치의 `partitions.csv`를 읽어 앱 768 KiB와 LittleFS 14.75 MiB를 배정합니다. 펌웨어와 LittleFS 이미지를 같은 파티션 구성으로 올려야 합니다.
 
 ### 펌웨어와 영상 올리기
 
-1. 배포 파일의 압축을 풉니다. GitHub에서 받은 폴더 이름에 `-main`이 붙어 있거나 이름이 다르면, 스케치가 들어 있는 폴더를 `ST77916_MJPEG_O3`로 바꿔 `.ino` 파일명과 맞춥니다.
-2. 폴더 안의 `ST77916_MJPEG_O3.ino`를 Arduino IDE에서 엽니다.
-3. `data/video.mjpeg`를 원하는 영상으로 교체합니다. 파일명은 정확히 `video.mjpeg`여야 합니다.
-4. 위 보드 설정을 적용하고 스케치를 컴파일·업로드합니다.
-5. LittleFS 업로드 도구로 **스케치의 `data/` 폴더 내용**을 업로드합니다. 업로드 중에는 시리얼 모니터를 닫아 둡니다.
-6. 시리얼 모니터를 115200 baud로 열어 재생 모드와 프레임 통계를 확인합니다.
+1. `ST77916_MJPEG_O3_P6_Player/ST77916_MJPEG_O3_P6_Player.ino`를 Arduino IDE에서 엽니다. 스케치 폴더 이름은 그대로 둡니다.
+2. 동봉된 영상을 사용하거나 `ST77916_MJPEG_O3_P6_Player/data/video.mjpeg`를 원하는 영상으로 교체합니다.
+3. 위 보드 설정을 적용하고 **Erase All Flash Before Sketch Upload**를 Disabled로 둔 뒤 업로드합니다.
+4. 시리얼 모니터를 닫고 LittleFS 업로더로 스케치의 `data/` 폴더 내용을 업로드합니다.
+5. 시리얼 모니터를 115200 baud로 열어 재생 모드와 프레임 통계를 확인합니다.
 
 새 보드에 처음 올리거나 파티션 구성을 바꿀 때는 펌웨어와 LittleFS 이미지를 모두 업로드해 주세요. 영상만 교체한다면 LittleFS 이미지만 다시 올리면 됩니다.
 
@@ -133,20 +132,15 @@ Arduino IDE에서 `ESP32S3 Dev Module`을 선택하고 다음 설정을 사용�
 PLAYBACK,mode=1-full-cache,video_bytes=...,frames=...,cached_bytes=...,cached_frames=...,input_bytes=...
 ```
 
-부팅 로그에서 `WIDECIRCLE_IDCT,profile=1,rows2=1`이면 SIMD 경로가 활성화된 상태입니다. `JPEG_OUTPUT_BUFFER,mcu_per_band=23,buffer_pixels=5888,circle_copy_skip=1`에서는 와이드 버퍼와 원 밖 복사 생략 설정을 확인할 수 있습니다.
+`LEARN_DONE`에 `ready=1`이 표시되면 변경 영역 기록이 끝난 상태입니다. 전체 화면 전송으로 전환되면 `LCD_FALLBACK`에 이유가 표시됩니다.
 
 `PLAYBACK_STATS`는 약 2초마다 실제 FPS, 프레임 간격 요약, 최대 간격, 100 ms 이상 지연된 간격 수와 평균 디코딩 시간(`decode_avg_ms`)을 출력합니다. `REPORT_FRAME_STATS` 설정으로 출력을 켜거나 끌 수 있습니다. `/video.mjpeg`가 없으면 `ERROR`가 출력됩니다.
 
 ## 저장소 구성
 
 ```text
-ST77916_MJPEG_O3.ino          # O3 재생 스케치
+ST77916_MJPEG_O3_P6_Player/   # Arduino 스케치, 예제 영상, 라이선스, CLI 설정
 ST77916 MJPEG Converter.app/  # macOS FFmpeg 컨버터
-data/video.mjpeg              # 예제 영상
-JPEGDEC_Circle.*              # 원형 출력 기능을 포함한 JPEG 디코더
-SimdIDCT.h, s3_idct_rows2.S    # ESP32-S3 IDCT SIMD
-ST77916Panel.h, PanelInit.h   # QSPI 화면 전송 및 초기화
-partitions.csv                # 앱과 LittleFS 파티션 구성
 ```
 
 동봉된 디코더는 Larry Bank / BitBank Software의 JPEGDEC를 바탕으로 수정했습니다. QSPI 명령 형식은 Arduino_GFX 구현을 따릅니다. [JPEGDEC 소스와 라이선스](https://github.com/bitbank2/JPEGDEC), [Arduino_GFX 소스와 라이선스](https://github.com/moononournation/Arduino_GFX)

@@ -20,6 +20,7 @@
 // limitations under the License.
 //===========================================================================
 //
+// P4 adds a guarded 4:2:0 DC0/EOB fast path to the local decoder.
 // MJPEG Player modification: added a guarded circular-display MCU skip path
 // in DecodeJPEG for baseline 360x360 4:2:0 frames. The remaining decoder code
 // is based on JPEGDEC 1.8.5 by Larry Bank / BitBank Software.
@@ -1408,6 +1409,7 @@ static int JPEGGetSOS(JPEGIMAGE *pJPEG, int *iOff)
             return 1; // bogus table numbers
         pJPEG->JPCI[j].dc_tbl_no = c >> 4;
         pJPEG->JPCI[j].ac_tbl_no = c & 0xf;
+        pJPEG->JPCI[j].scanOrder = uint8_t(i);
         pJPEG->JPCI[j].component_needed = 1; // mark this component as being included in the scan
     }
     pJPEG->iScanStart = buf[iOffset++]; // Get the scan start (or lossless predictor) for this scan
@@ -1692,6 +1694,7 @@ static int JPEGParseInfo(JPEGIMAGE *pPage, int bExtractThumb)
                         pPage->JPCI[i].component_id = s[iOffset++];
                         pPage->JPCI[i].component_index = (unsigned char)i;
                         ucSamp = s[iOffset++]; // get the h+v sampling factor
+                        pPage->JPCI[i].sampling = ucSamp;
                         if (i == 0) // Y component?
                             pPage->ucSubSample = ucSamp;
 //                        pPage->JPCI[i].h_samp_factor = ucSamp >> 4;
@@ -2095,7 +2098,9 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
     uint32_t ulBitOff;
     my_ulong ulBits; // local copies to allow compiler to use register vars
     uint8_t *pBuf, *pEnd, *pEnd2;
-    signed short *pMCU = &pJPEG->sMCUs[iMCU];
+    // A cropped MCU has a negative sentinel and no coefficient storage.
+    signed short *pMCU = iMCU < 0 ? nullptr : &pJPEG->sMCUs[iMCU];
+    const bool lazyClear = (pJPEG->blockProfile & BLOCK_LAZY_CLEAR) && pMCU;
     uint16_t u16MCUFlags;
     
     #define MIN_DCT_THRESHOLD 8
@@ -2115,7 +2120,7 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
         pMCU[1] = pMCU[8] = pMCU[9] = 0;
         pEnd2 = (uint8_t *)&cZigZag2[5]; // we only need to store the 4 elements we care about
     } else { // decode all the AC coefficients
-        memset(pMCU, 0, 64*sizeof(short)); // pre-fill with zero since we may skip coefficients
+        if (!lazyClear) memset(pMCU, 0, DCTSIZE * sizeof(*pMCU));
         pEnd2 = (uint8_t *)&cZigZag2[64];
     }
     u16MCUFlags = 0;
@@ -2157,7 +2162,7 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
             (*iDCPredictor) += (int)ulCode;
         }
     }
-    if (iMCU >= 0) { // non-skipped block
+    if (pMCU && !lazyClear) { // Lazy blocks save DC only when AC is present.
         pMCU[0] = (short)*iDCPredictor; // store in MCU[0]
     }
     if (pJPEG->ucACTable > 1) // unsupported
@@ -2197,6 +2202,12 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
             usHuff &= 0xf; // get (SSSS) - extra length
             if (pZig < pEnd2 && usHuff)
             {
+                // The first stored AC (even after ZRL) needs a clean block.
+                // DC-only callers use the predictor and replace all 64 output bytes.
+                if (lazyClear && !u16MCUFlags) {
+                    memset(pMCU, 0, DCTSIZE * sizeof(*pMCU));
+                    pMCU[0] = (short)*iDCPredictor;
+                }
                 ulCode = ulBits << ulBitOff;
                 ulTemp = ~(my_ulong) (((my_long) ulCode) >> (REGISTER_WIDTH-1)); // slide sign bit across other 63 bits
                 ulCode >>= (REGISTER_WIDTH - usHuff);
@@ -2243,6 +2254,12 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
             usHuff &= 0xf; // get (SSSS) - extra length
             if (pZig < pEnd2 && usHuff)
             {
+                // The first stored AC (even after ZRL) needs a clean block.
+                // DC-only callers use the predictor and replace all 64 output bytes.
+                if (lazyClear && !u16MCUFlags) {
+                    memset(pMCU, 0, DCTSIZE * sizeof(*pMCU));
+                    pMCU[0] = (short)*iDCPredictor;
+                }
                 ulCode = ulBits << ulBitOff;
                 ulTemp = ~(my_ulong) (((my_long) ulCode) >> (REGISTER_WIDTH-1)); // slide sign bit across other 63 bits
                 ulCode >>= (REGISTER_WIDTH - usHuff);
@@ -2262,6 +2279,7 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
       } // while
     } // 10-bit tables
 mcu_done:
+    if (lazyClear && !u16MCUFlags) ++pJPEG->clearSkips;
     pJPEG->bb.pBuf = pBuf;
     pJPEG->iVLCOff = (int)(pBuf - pJPEG->ucFileBuf);
     pJPEG->bb.ulBitOff = ulBitOff;
@@ -2674,10 +2692,56 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
         } // if column has data in it
     } // for each column
 #endif // NO SIMD
+    const bool fullSize = !(pJPEG->iOptions & (JPEG_SCALE_HALF | JPEG_SCALE_QUARTER | JPEG_SCALE_EIGHTH));
+    const bool singleColumn = pJPEG->idctProfile == IDCT_COLUMN_ZERO &&
+                              (pJPEG->u16MCUFlags & 0xfe) == 0;
+    bool fourColumns = false;
+#if JPEG_ENABLE_S3_IDCT_ROWS2 && JPEG_S3_IDCT_AVAILABLE
+    fourColumns = pJPEG->idctProfile == IDCT_FOUR_COLUMNS &&
+                  (pJPEG->u16MCUFlags & 0xf0) == 0 && (pJPEG->u16MCUFlags & 0xfc) != 0;
+#endif
+#if JPEG_VERIFY_EXPERIMENTAL_IDCT
+    bool verifyRows = false;
+    uint8_t experimentPixels[DCTSIZE];
+#else
+    constexpr bool verifyRows = false;
+#endif
+    if (fullSize && (singleColumn || fourColumns)) {
+#if JPEG_VERIFY_EXPERIMENTAL_IDCT
+        int16_t input[DCTSIZE];
+        memcpy(input, pMCUSrc, sizeof(input));
+#endif
+        bool applied = false;
+        if (singleColumn) {
+            // No horizontal AC coefficient. All eight pixels in each row are equal.
+            auto *out = reinterpret_cast<uint8_t *>(pMCUSrc);
+            for (unsigned row = 0; row < 8; ++row) {
+                const uint32_t pixel = ucRangeTable[(pMCUSrc[row * 8] >> 5) & 0x3ff];
+                const uint32_t fourPixels = pixel * 0x01010101u;
+                memcpy(out + row * 8, &fourPixels, sizeof(fourPixels));
+                memcpy(out + row * 8 + 4, &fourPixels, sizeof(fourPixels));
+            }
+            applied = true;
+        }
+#if JPEG_ENABLE_S3_IDCT_ROWS2 && JPEG_S3_IDCT_AVAILABLE
+        else {
+            applied = JPEGTryS3IDCTRows4(pMCUSrc);
+        }
+#endif
+        if (applied) {
+            ++pJPEG->idctExperimentBlocks;
+#if JPEG_VERIFY_EXPERIMENTAL_IDCT
+            memcpy(experimentPixels, pMCUSrc, sizeof(experimentPixels));
+            memcpy(pMCUSrc, input, sizeof(input));
+            verifyRows = true;
+#else
+            return;
+#endif
+        }
+    }
 #if JPEG_ENABLE_S3_IDCT_ROWS2 && JPEG_S3_IDCT_AVAILABLE
     // Use eight lanes only when columns 0 and 1 cover the row transform.
-    if ((pJPEG->u16MCUFlags & 0xfc) == 0 &&
-        !(pJPEG->iOptions & (JPEG_SCALE_HALF | JPEG_SCALE_QUARTER | JPEG_SCALE_EIGHTH)) &&
+    if (!verifyRows && fullSize && (pJPEG->u16MCUFlags & 0xfc) == 0 &&
         JPEGTryS3IDCTRows2(pMCUSrc)) {
         return;
     }
@@ -2800,6 +2864,12 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
 #endif
         pOutput += 8;
     } // for each row
+#if JPEG_VERIFY_EXPERIMENTAL_IDCT
+    // Keep the scalar output for display in the correctness build.
+    if (verifyRows && memcmp(experimentPixels, pMCUSrc, sizeof(experimentPixels)) != 0) {
+        ++pJPEG->idctMismatches;
+    }
+#endif
 } /* JPEGIDCT() */
 static void JPEGPutMCU8BitGray(JPEGIMAGE *pJPEG, int x, int iPitch)
 {
@@ -5009,6 +5079,105 @@ static int JPEGMCUOutsideCircle(int x, int y, int blockW, int blockH,
     return (dx * dx + dy * dy) > (radius2 * radius2);
 }
 
+#ifdef ESP32S3_SIMD
+// ITU-T T.81, Annexes C and F. For a 4:2:0 MCU, six repetitions of
+// (DC category 0, AC EOB) consume no amplitude bits and change no predictor.
+// The actual codewords can differ between frames, even within one video.
+struct FlatMCUCode {
+    uint32_t bits = 0;
+    unsigned length = 0;
+    uint8_t endOffset[REGISTER_WIDTH] = {};
+};
+
+static bool JPEGAppendZeroSymbol(const JPEGIMAGE *image, unsigned table, FlatMCUCode &key)
+{
+    if (!(image->ucHuffTableUsed & (1u << table))) return false;
+    // JPEGGetHuffTables stores the DHT in scratch space that becomes RGB output.
+    // This function is called before drawing anything into that space.
+    const auto *dht = reinterpret_cast<const uint8_t *>(image->usPixels) + table * HUFF_TABLEN;
+    uint32_t code = 0;
+    unsigned n = 0;
+    for (unsigned len = 1; len <= 16; ++len) {
+        unsigned count = dht[len - 1];
+        if (n + count > 256 || code + count >= (1u << len)) return false;
+        for (unsigned j = 0; j < count; ++j) {
+            if (dht[16 + n + j] == 0) {
+                if (key.length + len > 32) return false;
+                // Match P3's bit-reservoir reloads, including the offset
+                // used by the next non-flat block. Build this map once per JPEG.
+                for (unsigned start = 0; start < REGISTER_WIDTH; ++start) {
+                    unsigned bit = key.length ? key.endOffset[start] : start;
+                    if (bit > REGISTER_WIDTH - 17) bit &= 7;
+                    key.endOffset[start] = uint8_t(bit + len);
+                }
+                key.bits = (key.bits << len) | (code + j);
+                key.length += len;
+                return true;
+            }
+        }
+        n += count;
+        code = (code + count) << 1;
+    }
+    return false;
+}
+
+static FlatMCUCode JPEGFlatMCUCode(const JPEGIMAGE *image)
+{
+    // DecodeJPEG has already checked baseline, dimensions, crop, output and scale.
+    if (!image->huffmanEnabled || image->blockProfile != (BLOCK_SOLID | BLOCK_LAZY_CLEAR) ||
+        image->ucBpp != 24 || image->ucComponentsInScan != 3 || image->iResInterval ||
+        image->cApproxBitsLow || image->cApproxBitsHigh || image->b11Bit) return {};
+    FlatMCUCode key;
+    for (unsigned component = 0; component < 3; ++component) {
+        const auto &info = image->JPCI[component];
+        if (!info.component_needed || info.scanOrder != component ||
+            info.sampling != (component == 0 ? 0x22 : 0x11) ||
+            info.dc_tbl_no > 1 || info.ac_tbl_no > 1) return {};
+        const unsigned blocks = component == 0 ? 4 : 1;
+        for (unsigned j = 0; j < blocks; ++j) {
+            if (!JPEGAppendZeroSymbol(image, info.dc_tbl_no, key) ||
+                !JPEGAppendZeroSymbol(image, 4 + info.ac_tbl_no, key)) return {};
+        }
+    }
+    return key;
+}
+
+// Peek only into already filtered JPEG bytes. A miss, including a short
+// buffer tail, leaves the reader and all predictors untouched for P3.
+static inline bool JPEGConsumeFlatMCU(JPEGIMAGE *image, const FlatMCUCode &key)
+{
+    const unsigned start = image->bb.ulBitOff;
+    if (start >= REGISTER_WIDTH) return false;
+    const unsigned bit = start & 7;
+    const int offset = image->iVLCOff + int(start >> 3);
+    const unsigned endBit = bit + key.length;
+    const unsigned tail = key.endOffset[start];
+    const int next = image->iVLCOff + int((start + key.length - tail) >> 3);
+    if (offset + (endBit > 32 ? 5 : 4) > image->iVLCSize ||
+        next + int(sizeof(my_ulong)) > image->iVLCSize) return false;
+
+    const uint8_t *p = image->ucFileBuf + offset;
+    uint32_t word;
+    memcpy(&word, p, sizeof(word));
+    uint32_t prefix = __builtin_bswap32(word) << bit;
+    if (endBit > 32) prefix |= uint32_t(p[4]) >> (8 - bit);
+    if ((prefix >> (32 - key.length)) != key.bits) return false;
+
+    image->iVLCOff = next;
+    image->bb.pBuf = image->ucFileBuf + next;
+    image->bb.ulBitOff = tail;
+    my_ulong refill;
+    memcpy(&refill, image->bb.pBuf, sizeof(refill));
+#if REGISTER_WIDTH == 64
+    image->bb.ulBits = __builtin_bswap64(refill);
+#else
+    image->bb.ulBits = __builtin_bswap32(refill);
+#endif
+    image->u16MCUFlags = 0;
+    return true;
+}
+#endif
+
 //
 // Decode the image
 // returns 0 for error, 1 for success
@@ -5129,6 +5298,16 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                    iScaleShift == 0 && mcuCX == 16 && mcuCY == 16 &&
                    pJPEG->pFramebuffer == NULL);
     
+    // The new paths depend on the six-block layout and the full-size DC fill.
+    if (!bCircleSkip || pJPEG->ucNumComponents != 3 || pJPEG->ucSubSample != 0x22 ||
+        pJPEG->ucPixelType != RGB565_BIG_ENDIAN || pJPEG->iOptions != 0 ||
+        pJPEG->iScanStart != 0 || pJPEG->iScanEnd != 63) {
+        pJPEG->blockProfile = 0;
+    }
+    const bool trySolid = (pJPEG->blockProfile & BLOCK_SOLID) != 0;
+#ifdef ESP32S3_SIMD
+    const FlatMCUCode flatCode = JPEGFlatMCUCode(pJPEG);
+#endif
     iQuant1 = pJPEG->sQuantTable[pJPEG->JPCI[0].quant_tbl_no*DCTSIZE]; // DC quant values
     iQuant2 = pJPEG->sQuantTable[pJPEG->JPCI[1].quant_tbl_no*DCTSIZE];
     iQuant3 = pJPEG->sQuantTable[pJPEG->JPCI[2].quant_tbl_no*DCTSIZE];
@@ -5213,6 +5392,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                 pJPEG->usPixels = &pAlignedPixels[iDMAOffset]; // make sure output is correct offset for DMA   
             }
 
+            bool allDC = true;
             iSkipMask = 0; // assume not skipping
             bCircleBlockSkip = 0;
             if (pJPEG->ucMode != 0x52 && (bSkipRow || x*mcuCX < pJPEG->iCropX || x*mcuCX > pJPEG->iCropX+pJPEG->iCropCX)) {
@@ -5227,6 +5407,30 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                 iSkipMask = MCU_SKIP;
                 bCircleBlockSkip = 1;
             }
+#ifdef ESP32S3_SIMD
+            // For a match, reuse the exact P3 SIMD row conversion below.
+            // Only the first row is needed by the solid-color path. No other
+            // output path may read these partially populated sample tiles.
+            if (flatCode.length && (iPitch & 15) == 0 && xoff + 16 <= iPitch &&
+                JPEGConsumeFlatMCU(pJPEG, flatCode)) {
+                if (iSkipMask) {
+                    ++pJPEG->hiddenHits;
+                } else {
+                    ++pJPEG->huffHits;
+                    pJPEG->clearSkips += 6;
+                    const uint8_t yDC = ucRangeTable[((iDCPred0 * iQuant1) >> 5) & 0x3ff];
+                    const uint8_t cbDC = ucRangeTable[((iDCPred1 * iQuant2) >> 5) & 0x3ff];
+                    const uint8_t crDC = ucRangeTable[((iDCPred2 * iQuant3) >> 5) & 0x3ff];
+                    memset(pJPEG->sMCUs + MCU0, yDC, 8);
+                    memset(pJPEG->sMCUs + MCU1, yDC, 8);
+                    memset(pJPEG->sMCUs + MCU2, yDC, 8);
+                    memset(pJPEG->sMCUs + MCU3, yDC, 8);
+                    memset(pJPEG->sMCUs + MCU4, cbDC, 8);
+                    memset(pJPEG->sMCUs + MCU5, crDC, 8);
+                }
+                goto mcu_decoded;
+            }
+#endif
             pJPEG->ucACTable = cACTable0;
             pJPEG->ucDCTable = cDCTable0;
             // do the first luminance component
@@ -5246,6 +5450,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
             }
             else
             {
+                allDC = false;
                 JPEGIDCT(pJPEG, iLum0, pJPEG->JPCI[0].quant_tbl_no); // first quantization table
             }
             // do the second luminance component
@@ -5267,6 +5472,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                 }
                 else
                 {
+                    allDC = false;
                     JPEGIDCT(pJPEG, iLum1, pJPEG->JPCI[0].quant_tbl_no); // first quantization table
                 }
                 if (pJPEG->ucSubSample == 0x22)
@@ -5287,6 +5493,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                     }
                     else
                     {
+                        allDC = false;
                         JPEGIDCT(pJPEG, iLum2, pJPEG->JPCI[0].quant_tbl_no); // first quantization table
                     }
                     if (pJPEG->ucMode == 0xc2) { // progressive
@@ -5305,6 +5512,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                     }
                     else
                     {
+                        allDC = false;
                         JPEGIDCT(pJPEG, iLum3, pJPEG->JPCI[0].quant_tbl_no); // first quantization table
                     }
                 } // if 2:2 subsampling
@@ -5340,6 +5548,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                     }
                     else
                     {
+                        allDC = false;
                         JPEGIDCT(pJPEG, iCr, pJPEG->JPCI[1].quant_tbl_no); // second quantization table
                     }
                     // second chroma
@@ -5361,10 +5570,14 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                     }
                     else
                     {
+                        allDC = false;
                         JPEGIDCT(pJPEG, iCb, pJPEG->JPCI[2].quant_tbl_no);
                     }
                 }
             } // if color components present
+#ifdef ESP32S3_SIMD
+mcu_decoded:
+#endif
             if (!iSkipMask) { // this MCU is not skipped
                 if (pJPEG->ucPixelType >= EIGHT_BIT_GRAYSCALE) {
                     JPEGPutMCU8BitGray(pJPEG, xoff, iPitch); // grayscale or color is being drawn as grayscale
@@ -5383,6 +5596,25 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                             JPEGPutMCU21(pJPEG, xoff, iPitch);
                             break;
                         case 0x22:
+#ifdef ESP32S3_SIMD
+                            // Six DC-only blocks ensure constant Cb/Cr. Check all four
+                            // Y tiles too. Use the regular S3 converter for row zero
+                            // so saturation, rounding and byte order stay identical.
+                            if (trySolid && allDC && !iErr && (iPitch & 15) == 0 &&
+                                xoff + 16 <= iPitch) {
+                                auto *src = reinterpret_cast<uint8_t *>(pJPEG->sMCUs);
+                                if (src[0] == src[MCU1 * 2] && src[0] == src[MCU2 * 2] &&
+                                    src[0] == src[MCU3 * 2]) {
+                                    auto *out = pJPEG->usPixels + xoff;
+                                    s3_ycbcr_convert_420(src, src + MCU4 * 2, src + MCU5 * 2,
+                                                         out, i16_Consts, RGB565_BIG_ENDIAN);
+                                    for (int row = 1; row < 16; ++row)
+                                        memcpy(out + row * iPitch, out, 16 * sizeof(*out));
+                                    ++pJPEG->solidHits;
+                                    break;
+                                }
+                            }
+#endif
                             JPEGPutMCU22(pJPEG, xoff, iPitch);
                             break;
                     } // switch on color option

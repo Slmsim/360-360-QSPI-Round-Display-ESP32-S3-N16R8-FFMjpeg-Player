@@ -22,6 +22,7 @@ this is where i bought: [[https://ko.aliexpress.com/item/1005012845006769.html?s
 - Two JPEG decoder workers run on the two CPU cores.
 - Complete 16×16 JPEG blocks that fall entirely outside the circular display are skipped.
 - The firmware automatically selects one of two memory modes.
+- P6 learns the changed rectangle between consecutive RGB565 frames during the first loop. After learning, frames with changes covering at least 90% of the screen use full-frame transfers. Identical frames skip LCD transfer. Partial updates use baseline 4:2:0 JPEG.
 
 | Mode | Serial label | Behavior |
 |---|---|---|
@@ -34,7 +35,7 @@ The custom partition table allocates 14.75 MiB to LittleFS for video storage. Th
 
 ## Playback speed
 
-The default `VIDEO_FPS` cap is 60 FPS. This is a playback target, not a guaranteed frame rate. Actual speed depends on scene complexity, JPEG quality, and whether the video is cached in PSRAM. In tests on this board, simple clips reached about 45 FPS, while more complex clips ran around the 20 FPS range.
+The default `VIDEO_FPS` cap is 60 FPS. The P6 test build sustained 60 FPS with the included 747-frame clip cached in PSRAM. Actual speed depends on scene complexity, JPEG quality, caching, and the size of the changed area.
 
 MJPEG does not store a playback interval for each frame, so set `VIDEO_FPS` to match the frame rate used when converting the video. To change the playback target, edit this value in the selected sketch:
 
@@ -65,13 +66,13 @@ Check that the display module accepts 3.3 V power and logic levels. Pin labels c
 
 ## Preparing a video
 
-The firmware opens `/video.mjpeg`. Save the converted video as `data/video.mjpeg` inside the sketch folder you chose, then upload it to LittleFS.
+The firmware opens `/video.mjpeg`. Save the converted video as `data/video.mjpeg` inside `ST77916_MJPEG_O3_P6_Player/`, then upload it to LittleFS.
 
 - The file must be a sequence of 360×360 baseline JPEG frames concatenated into an MJPEG stream.
 - Each JPEG frame must be no larger than 128 KiB.
 - MP4 files cannot be played directly; convert them to MJPEG first.
 - Match the converter's frame rate to the firmware's `VIDEO_FPS` value.
-- An example video is included in the `data/video.mjpeg` file in each sketch folder.
+- An example video is included in the `data/video.mjpeg` file in the sketch folder.
 - Audio is not supported.
 
 ## Arduino IDE setup and upload
@@ -81,40 +82,29 @@ The firmware opens `/video.mjpeg`. Save the converted video as `data/video.mjpeg
 - Arduino IDE with the ESP32 board support package
 - Arduino_GFX library (version 1.6.9)
 
-JPEGDEC is bundled in each sketch folder with the circular-display decoder changes, so a separate JPEGDEC installation is not required. The project was prepared with Arduino-ESP32 3.3.11 and ESP-IDF 5.5.5.
+JPEGDEC is bundled in the sketch folder with the circular-display decoder changes, so a separate JPEGDEC installation is not required. The project was prepared with Arduino-ESP32 3.3.11 and ESP-IDF 5.5.5.
 
 ### Board settings
 
-Select `ESP32S3 Dev Module` in Arduino IDE and use these settings:
+Select `ESP32S3 Dev Module` in Arduino IDE and use the following settings.
 
 | Setting | Value |
 |---|---|
 | Flash Size | 16 MB (128 Mbit) |
 | PSRAM | OPI PSRAM |
 | USB CDC On Boot | Enabled |
-| Partition Scheme | Custom, using the `partitions.csv` in the selected sketch folder |
 
-The custom partition table provides 768 KiB for the app and 14.75 MiB for LittleFS. Use the same partition layout for the firmware and LittleFS image.
+The ESP32 core and LittleFS uploader use the sketch's `partitions.csv`. It provides 768 KiB for the app and 14.75 MiB for LittleFS. Use the same partition layout for the firmware and LittleFS image.
 
 ### Flashing the firmware and video
 
-1. Choose `ST77916_MJPEG_O2/` for the standard build or `ST77916_MJPEG_O3_Boosted/` for the optimized comparison build.
-2. Open the matching `.ino` file inside that folder in Arduino IDE.
-3. Replace `data/video.mjpeg` with your video. Keep the exact filename `video.mjpeg`.
-4. Select the board settings above, then compile and upload the sketch.
-5. Use a LittleFS upload tool to upload the **contents of the selected sketch folder's `data/` directory**. Close Serial Monitor while uploading.
-6. Open Serial Monitor at 115200 baud to check the selected playback mode and frame statistics.
+1. Open `ST77916_MJPEG_O3_P6_Player/ST77916_MJPEG_O3_P6_Player.ino` in Arduino IDE.
+2. Use the bundled clip or replace `ST77916_MJPEG_O3_P6_Player/data/video.mjpeg` with output from the included macOS FFmpeg converter.
+3. Apply the board settings above and upload the sketch with **Erase All Flash Before Sketch Upload** disabled.
+4. Close Serial Monitor and upload the sketch's `data/` directory with the LittleFS uploader.
+5. Open Serial Monitor at 115200 baud to check the playback mode and frame statistics.
 
 When using a board for the first time or changing the partition layout, upload both the firmware and the LittleFS image. When only replacing the video, upload the LittleFS image again; the firmware does not need to be re-uploaded.
-
-## O2 and O3 builds
-
-| Folder | Compiler option | Description |
-|---|---|---|
-| `ST77916_MJPEG_O2/` | `-O2` | Standard build |
-| `ST77916_MJPEG_O3_Boosted/` | `-O3` | Higher-optimization comparison build |
-
-Both sketches use the same playback code and memory policy. The compiler optimization option in `build_opt.h` is the intended difference. Keep the video and board settings the same when comparing them. O3 does not guarantee faster playback for every video.
 
 ## Serial output
 
@@ -124,15 +114,15 @@ At startup, the `PLAYBACK` line reports the automatically selected cache mode, f
 PLAYBACK,mode=1-full-cache,video_bytes=...,frames=...,cached_bytes=...,cached_frames=...,input_bytes=...
 ```
 
+`ready=1` in the `LEARN_DONE` line indicates that the window table is ready. `LCD_FALLBACK` reports when the player uses full-frame transfers for the clip.
+
 `PLAYBACK_STATS` is printed about every two seconds. It reports actual FPS, frame interval summaries, the maximum interval, and the number of intervals at or above 100 ms. Toggle this output with the `REPORT_FRAME_STATS` setting. If the file is missing or its JPEG format is unsupported, the firmware prints an `ERROR` line.
 
 ## Repository contents
 
 ```text
-ST77916_MJPEG_O2/          # Standard -O2 build and example video
-ST77916_MJPEG_O3_Boosted/  # -O3 comparison build and example video
-licenses/                 # Third-party licenses
-THIRD_PARTY.md             # Third-party code and license notices
+ST77916_MJPEG_O3_P6_Player/   # Arduino sketch, example video, licenses, and CLI preset
+ST77916 MJPEG Converter.app/  # macOS FFmpeg converter
 ```
 
-See [THIRD_PARTY.md](THIRD_PARTY.md) for third-party code and license details. Check the usage rights of any video or library you replace before redistributing it. Improvements and pull requests are welcome.
+The bundled decoder is based on JPEGDEC, and the QSPI command framing follows Arduino_GFX. License notices are in the sketch's `licenses/` directory. [JPEGDEC](https://github.com/bitbank2/JPEGDEC) · [Arduino_GFX](https://github.com/moononournation/Arduino_GFX)

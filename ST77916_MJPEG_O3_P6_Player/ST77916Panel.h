@@ -4,18 +4,16 @@
 #include <driver/spi_master.h>
 #include <esp_heap_caps.h>
 #include <string.h>
+#include "TransferWindow.h"
 
-// Full-frame writer using two internal SRAM DMA buffers.
+// LCD DMA uses 16 KiB chunks, two SRAM slots in one allocation.
+// Preserve the tested SPI queue depth of four; at most two requests are pending.
 class ST77916Panel {
 public:
-  bool begin(size_t chunkBytes, int isrCore) {
-    chunkBytes_ = chunkBytes;
-    if (chunkBytes_ < 64 || chunkBytes_ > 16384 || chunkBytes_ % 64) return false;
-    for (unsigned i = 0; i < DMA_SLOTS; ++i) {
-      dma_[i] = static_cast<uint8_t *>(heap_caps_aligned_alloc(
-          64, chunkBytes_, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-      if (!dma_[i]) { freeBuffers(); return false; }
-    }
+  bool begin(int isrCore) {
+    dma_ = static_cast<uint8_t *>(heap_caps_aligned_alloc(
+        64, CHUNK_BYTES * DMA_SLOTS, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    if (!dma_) return false;
 
     pinMode(CS, OUTPUT);
     digitalWrite(CS, HIGH);
@@ -26,7 +24,7 @@ public:
     bus.quadwp_io_num = 6;
     bus.quadhd_io_num = 7;
     bus.data4_io_num = bus.data5_io_num = bus.data6_io_num = bus.data7_io_num = -1;
-    bus.max_transfer_sz = 16384;
+    bus.max_transfer_sz = CHUNK_BYTES;
     bus.flags = SPICOMMON_BUSFLAG_MASTER | SPICOMMON_BUSFLAG_GPIO_PINS;
     bus.isr_cpu_id = isrCore == 0 ? ESP_INTR_CPU_AFFINITY_0 : ESP_INTR_CPU_AFFINITY_1;
     if (spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO) != ESP_OK) {
@@ -40,7 +38,7 @@ public:
     dev.clock_speed_hz = 40000000;
     dev.spics_io_num = -1;
     dev.flags = SPI_DEVICE_HALFDUPLEX;
-    dev.queue_size = DMA_SLOTS;
+    dev.queue_size = SPI_QUEUE_DEPTH;
     if (spi_bus_add_device(SPI2_HOST, &dev, &device_) != ESP_OK) {
       spi_bus_free(SPI2_HOST); freeBuffers(); return false;
     }
@@ -69,28 +67,30 @@ public:
     }
   }
 
-  void writeFrame(const uint16_t *pixels) {
+  void writeFrame(const uint16_t *pixels, TransferWindow rect) {
+    require(rect.valid());
+    size_t remain = rect.bytes();
+    if (!remain) return;
     ESP_ERROR_CHECK(spi_device_acquire_bus(device_, portMAX_DELAY));
-    const uint8_t extent[] = {0, 0, 1, 0x67};
-    const uint8_t vertical[] = {0, 0, 1, 0x67};
-    command(0x2a, extent, 4);
-    command(0x2b, vertical, 4);
+    setRange(0x2a, rect.x(), rect.x() + rect.width() - 1);
+    setRange(0x2b, rect.y(), rect.y() + rect.height() - 1);
     command(0x2c, nullptr, 0);
 
-    const auto *data = reinterpret_cast<const uint8_t *>(pixels);
-    size_t remain = 360 * 360 * sizeof(uint16_t);
+    size_t offset = 0;
     digitalWrite(CS, LOW);
     bool first = true;
     unsigned pending = 0, submitted = 0;
+    const unsigned slotMask = DMA_SLOTS - 1;
     while (remain) {
-      const size_t bytes = min(remain, chunkBytes_);
-      const unsigned slot = submitted % DMA_SLOTS;
+      const size_t bytes = min(remain, CHUNK_BYTES);
+      const unsigned slot = submitted & slotMask;
       if (pending == DMA_SLOTS) {
         reap(&transactions_[slot].base);
         --pending;
       }
 
-      memcpy(dma_[slot], data, bytes);
+      auto *buffer = dma_ + slot * CHUNK_BYTES;
+      rect.pack(buffer, pixels, offset, bytes);
       auto &transaction = transactions_[slot];
       transaction = {};
       transaction.base.flags = SPI_TRANS_MODE_QIO;
@@ -101,18 +101,18 @@ public:
         transaction.base.flags |= SPI_TRANS_VARIABLE_CMD | SPI_TRANS_VARIABLE_ADDR |
                                   SPI_TRANS_VARIABLE_DUMMY;
       }
-      transaction.base.tx_buffer = dma_[slot];
+      transaction.base.tx_buffer = buffer;
       transaction.base.length = bytes * 8;
       ESP_ERROR_CHECK(spi_device_queue_trans(device_, &transaction.base, portMAX_DELAY));
       ++pending;
       first = false;
       ++submitted;
-      data += bytes;
+      offset += bytes;
       remain -= bytes;
     }
 
     while (pending) {
-      const unsigned slot = (submitted - pending) % DMA_SLOTS;
+      const unsigned slot = (submitted - pending) & slotMask;
       reap(&transactions_[slot].base);
       --pending;
     }
@@ -122,16 +122,23 @@ public:
 
 private:
   static constexpr int CS = 10;
-  static constexpr unsigned DMA_SLOTS = 2;
-  size_t chunkBytes_ = 8192;
+  static constexpr unsigned DMA_SLOTS = 2, SPI_QUEUE_DEPTH = 4;
+  static constexpr size_t CHUNK_BYTES = 16384;
   spi_device_handle_t device_ = nullptr;
-  uint8_t *dma_[DMA_SLOTS] = {};
+  uint8_t *dma_ = nullptr;
   spi_transaction_ext_t transactions_[DMA_SLOTS] = {};
 
   void freeBuffers() {
-    for (auto &p : dma_) { heap_caps_free(p); p = nullptr; }
+    heap_caps_free(dma_);
+    dma_ = nullptr;
   }
   static void require(bool condition) { if (!condition) abort(); }
+
+  void setRange(uint8_t cmd, unsigned start, unsigned last) {
+    alignas(4) const uint8_t range[] = {
+      uint8_t(start >> 8), uint8_t(start), uint8_t(last >> 8), uint8_t(last)};
+    command(cmd, range, sizeof(range));
+  }
 
   void command(uint8_t cmd, const uint8_t *data, size_t bytes) {
     spi_transaction_t transaction = {};

@@ -6,9 +6,7 @@
 struct JpegPixelOutput {
   uint16_t *frame = nullptr;
 
-  void reset(uint16_t *target) {
-    frame = target;
-  }
+  void reset(uint16_t *target) { frame = target; }
 
   static int draw(JPEGDRAW *block) {
     auto &self = *static_cast<JpegPixelOutput *>(block->pUser);
@@ -20,8 +18,9 @@ struct JpegPixelOutput {
     const size_t bytes = static_cast<size_t>(end - start) * sizeof(uint16_t);
     const int rows = min(block->iHeight, 360 - block->y);
     for (int row = 0; row < rows; ++row) {
-      memcpy(self.frame + (block->y + row) * 360 + block->x + start,
-             block->pPixels + row * block->iWidth + start, bytes);
+      auto *dst = self.frame + (block->y + row) * 360 + block->x + start;
+      const auto *src = block->pPixels + row * block->iWidth + start;
+      memcpy(dst, src, bytes);
     }
     return 1;
   }
